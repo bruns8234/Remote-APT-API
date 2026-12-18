@@ -11,7 +11,7 @@ Kleiner Dienst für Raspberry Pi OS. Home Assistant fragt damit verfügbare APT-
 ```bash
 sudo apt-get install python3-apt
 sudo install -d -m 0755 /opt/linux-remote-updater /etc/linux-remote-updater
-sudo install -m 0644 apt_status.py apt_api.py /opt/linux-remote-updater/
+sudo install -m 0644 apt_status.py apt_api.py VERSION /opt/linux-remote-updater/
 sudo install -m 0755 apt-check /opt/linux-remote-updater/apt-check
 sudo ln -sfn /opt/linux-remote-updater/apt-check /usr/local/bin/apt-check
 sudo install -m 0644 config.env.example /etc/linux-remote-updater/config.env
@@ -33,13 +33,21 @@ Header bei jedem Aufruf: `Authorization: Bearer <token>`. Ohne gültiges Token a
 
 | Methode | Pfad | Bedeutung |
 | --- | --- | --- |
-| GET | `/v1/update_available` | Anzahl Updates, Autoremove, `kept_back`, Reboot-Flag, Cache-Alter, letzte Aktion |
+| GET | `/v1/update_available` | Anzahl Updates, Autoremove, `kept_back`, Reboot-Flag, Cache-Alter, Programmversion, letzte Aktion |
 | GET | `/v1/list_updates` | Paketliste (`name`, `current`, `candidate`, `is_sec`, `reason`) |
 | POST | `/v1/run_update` | `apt-get update` |
 | POST | `/v1/run_upgrade` | `apt-get upgrade` oder, mit `{"full_upgrade": true}`, `full-upgrade` |
 | POST | `/v1/run_autoremove` | `apt-get autoremove` ohne `--purge` |
 
 `full_upgrade` fehlt heißt `false`. Ein anderer Typ als Bool oder ein unbekanntes Feld wird mit HTTP 400 abgelehnt. Läuft schon apt (auch `unattended-upgrades`), antwortet POST mit HTTP 409.
+
+Ist das Root-Dateisystem normalerweise nur lesbar, kann `REMOUNT_PATHS` in `config.env` absolute Mountpoints nennen, getrennt durch Doppelpunkte:
+
+```
+REMOUNT_PATHS=/:/boot/firmware
+```
+
+Dann hängt der Dienst genau diese Pfade vor `run_update`, `run_upgrade` und `run_autoremove` beschreibbar ein und danach wieder nur lesbar. Abfragen ändern den Mount-Zustand nicht. Ohne die Zeile passiert kein Remount. Schlägt das Beschreibbar-Machen fehl, startet apt nicht (`remount_rw_failed`). Schlägt das Zurückschalten fehl, ist `operation.success` trotzdem `false` (`remount_ro_failed`), auch wenn apt selbst durchgelaufen ist. `update_available` enthält dann zusätzlich `filesystem` mit `ro`, `rw` oder `mixed`.
 
 Security-Updates sind Pakete, deren Archive oder Origin `security` enthält, auf Raspberry Pi OS also das Debian-Pocket `bookworm-security`. Pakete nur aus `archive.raspberrypi.com` zählen als reguläre Updates. `kept_back` sind Pakete, die ein normales Upgrade nicht mitnimmt.
 
@@ -78,6 +86,7 @@ rest:
           - cache_age_seconds
           - hostname
           - os_version
+          - version
           - busy
           - operation
 

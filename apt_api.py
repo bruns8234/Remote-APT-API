@@ -109,6 +109,79 @@ def load_token(path: str) -> str:
     return token
 
 
+def read_version(path: Path | None = None) -> str:
+    version_file = path or Path(__file__).resolve().parent / "VERSION"
+    try:
+        version = version_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return "unknown"
+    return version or "unknown"
+
+
+def parse_remount_paths(raw: str | None) -> list[str]:
+    if raw is None or raw.strip() == "":
+        return []
+    paths = []
+    seen = set()
+    for part in raw.split(":"):
+        path = part.strip()
+        if path == "":
+            raise SystemExit("REMOUNT_PATHS contains an empty path")
+        if not path.startswith("/"):
+            raise SystemExit(f"REMOUNT_PATHS entry must be absolute: {path}")
+        if path in seen:
+            raise SystemExit(f"REMOUNT_PATHS contains {path} more than once")
+        seen.add(path)
+        paths.append(path)
+    return paths
+
+
+def validate_remount_paths(paths: list[str]) -> None:
+    for path in paths:
+        if not os.path.ismount(path):
+            raise SystemExit(f"REMOUNT_PATHS entry is not a mount point: {path}")
+
+
+def mount_access_mode(path: str) -> str:
+    process = subprocess.run(
+        ["findmnt", "-n", "-o", "OPTIONS", "-T", path],
+        capture_output=True,
+        text=True,
+    )
+    if process.returncode != 0:
+        detail = (process.stderr or process.stdout).strip()
+        raise RuntimeError(detail or f"findmnt failed for {path}")
+    options = [item.strip() for item in process.stdout.strip().split(",") if item.strip()]
+    # Exact tokens. "errors=remount-ro" is not a read-only mount.
+    if "ro" in options:
+        return "ro"
+    if "rw" in options:
+        return "rw"
+    raise RuntimeError(f"mount options for {path} have neither ro nor rw")
+
+
+def filesystem_state(paths: list[str], read_mode=mount_access_mode) -> str:
+    modes = [read_mode(path) for path in paths]
+    if all(mode == "ro" for mode in modes):
+        return "ro"
+    if all(mode == "rw" for mode in modes):
+        return "rw"
+    return "mixed"
+
+
+def remount_mountpoint(path: str, mode: str) -> None:
+    if mode not in ("ro", "rw"):
+        raise ValueError(mode)
+    process = subprocess.run(
+        ["mount", "-o", f"remount,{mode}", path],
+        capture_output=True,
+        text=True,
+    )
+    if process.returncode != 0:
+        detail = (process.stderr or process.stdout).strip()
+        raise RuntimeError(detail or f"remount {mode} failed for {path}")
+
+
 def dpkg_lock_held(path: str = DPKG_LOCK) -> bool:
     try:
         fd = os.open(path, os.O_RDWR)
@@ -205,11 +278,25 @@ def parse_object(raw: bytes, allowed: set[str]) -> dict:
 class ServiceState:
     """Eine APT-Aktion zur Zeit, plus der letzte erfolgreich gelesene Cache-Stand."""
 
-    def __init__(self, load_snapshot, load_meta, run_command, lock_held):
+    def __init__(
+        self,
+        load_snapshot,
+        load_meta,
+        run_command,
+        lock_held,
+        remount_paths=None,
+        remount=None,
+        read_mount_mode=None,
+        version="unknown",
+    ):
         self.load_snapshot = load_snapshot
         self.load_meta = load_meta
         self.run_command = run_command
         self.lock_held = lock_held
+        self.remount_paths = list(remount_paths or [])
+        self.remount = remount or remount_mountpoint
+        self.read_mount_mode = read_mount_mode or mount_access_mode
+        self.version = version
         self._state = threading.Lock()
         # Gehalten während eines Cache-Lesens und während apt-get läuft.
         # Der APT-Thread gibt die Sperre wieder frei, auch wenn ein Request-Thread sie nahm.
@@ -234,7 +321,7 @@ class ServiceState:
     def update_available(self) -> dict:
         meta = self.load_meta()
         snapshot, busy, operation = self._read_snapshot()
-        return {
+        payload = {
             "updates": snapshot["updates"],
             "regular": snapshot["regular"],
             "security": snapshot["security"],
@@ -245,9 +332,13 @@ class ServiceState:
             "cache_age_seconds": meta["cache_age_seconds"],
             "hostname": meta["hostname"],
             "os_version": meta["os_version"],
-            "busy": busy,
-            "operation": operation,
+            "version": self.version,
         }
+        if self.remount_paths:
+            payload["filesystem"] = self._filesystem_value()
+        payload["busy"] = busy
+        payload["operation"] = operation
+        return payload
 
     def list_updates(self) -> dict:
         snapshot, busy, _operation = self._read_snapshot()
@@ -369,32 +460,96 @@ class ServiceState:
         self._op_error = error
         self._op_log = cap_log(log)
 
+    def _filesystem_value(self) -> str:
+        try:
+            return filesystem_state(self.remount_paths, self.read_mount_mode)
+        except Exception as exc:
+            print(f"could not read filesystem state: {exc}", file=sys.stderr, flush=True)
+            return "unknown"
+
+    def _remount(self, mode: str, rollback: bool) -> str | None:
+        if not self.remount_paths:
+            return None
+        switched = []
+        errors = []
+        for path in self.remount_paths:
+            try:
+                self.remount(path, mode)
+            except Exception as exc:
+                stayed = "read-only" if mode == "rw" else "read-write"
+                errors.append(f"{path} stayed {stayed}: {one_line(exc)}")
+                if rollback:
+                    break
+            else:
+                switched.append(path)
+        if not errors:
+            return None
+        message = "; ".join(errors)
+        if not rollback:
+            return message
+        rollback_errors = []
+        for done in reversed(switched):
+            try:
+                self.remount(done, "ro")
+            except Exception as exc:
+                rollback_errors.append(f"{done}: {one_line(exc)}")
+        if rollback_errors:
+            message += "; rollback to read-only failed: " + "; ".join(rollback_errors)
+        return message
+
     def _run(self, command: list[str]) -> None:
         code = 1
         log = ""
         error = None
+        failure_code = None
         try:
-            def on_log(text: str) -> None:
-                with self._state:
-                    if self._op_state == "running":
-                        self._op_log = text
+            rw_error = self._remount("rw", rollback=True)
+            if rw_error:
+                error = rw_error
+                failure_code = "remount_rw_failed"
+            else:
+                try:
+                    def on_log(text: str) -> None:
+                        with self._state:
+                            if self._op_state == "running":
+                                self._op_log = text
 
-            code, log = self.run_command(command, on_log)
-        except Exception as exc:
-            error = f"apt-get could not be started: {exc}"
-            print(error, file=sys.stderr, flush=True)
+                    code, log = self.run_command(command, on_log)
+                except Exception as exc:
+                    error = f"apt-get could not be started: {exc}"
+                    failure_code = "apt_failed"
+                    print(error, file=sys.stderr, flush=True)
+                else:
+                    if code != 0:
+                        error = f"apt-get exited with status {code}"
+                        failure_code = "apt_failed"
         finally:
             try:
+                ro_error = self._remount("ro", rollback=False)
                 with self._state:
-                    if error is not None or code != 0:
+                    if failure_code == "remount_rw_failed":
+                        message = error or "remount read-write failed"
+                        if ro_error:
+                            message = f"{message}; {ro_error}"
+                        self._mark_finished(False, "remount_rw_failed", message, log)
+                    elif ro_error and error is None:
                         self._mark_finished(
-                            success=False,
-                            code="apt_failed",
-                            error=error or f"apt-get exited with status {code}",
-                            log=log,
+                            False,
+                            "remount_ro_failed",
+                            f"apt succeeded, but {ro_error}",
+                            log,
                         )
+                    elif ro_error and error is not None:
+                        self._mark_finished(
+                            False,
+                            "remount_ro_failed",
+                            f"{error}; {ro_error}",
+                            log,
+                        )
+                    elif error is not None:
+                        self._mark_finished(False, failure_code or "apt_failed", error, log)
                     else:
-                        self._mark_finished(success=True, code=None, error=None, log=log)
+                        self._mark_finished(True, None, None, log)
                     print(
                         f"operation {self._op_name} finished success={self._op_success}",
                         file=sys.stderr,
@@ -577,11 +732,16 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"cannot read token file: {exc}") from exc
     if not os.access(APT_GET, os.X_OK):
         raise SystemExit(f"apt-get not executable: {APT_GET}")
+    remount_paths = parse_remount_paths(os.environ.get("REMOUNT_PATHS"))
+    validate_remount_paths(remount_paths)
+    version = read_version()
     state = ServiceState(
         load_snapshot=load_apt_snapshot,
         load_meta=load_host_meta,
         run_command=run_apt_get,
         lock_held=dpkg_lock_held,
+        remount_paths=remount_paths,
+        version=version,
     )
     try:
         server = AppServer((args.listen, args.port), token, state)
@@ -596,7 +756,11 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
-    print(f"listening on {args.listen}:{args.port}", file=sys.stderr, flush=True)
+    print(
+        f"listening on {args.listen}:{args.port} ({version})",
+        file=sys.stderr,
+        flush=True,
+    )
     try:
         server.serve_forever()
     finally:
