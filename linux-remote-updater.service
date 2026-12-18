@@ -1,0 +1,18 @@
+[Unit]
+Description=Remote APT API
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+EnvironmentFile=/etc/linux-remote-updater/config.env
+ExecStart=/usr/bin/python3 /opt/linux-remote-updater/apt_api.py
+WorkingDirectory=/opt/linux-remote-updater
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=infinity
+
+[Install]
+WantedBy=multi-user.target
