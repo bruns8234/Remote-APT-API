@@ -41,13 +41,21 @@ Header bei jedem Aufruf: `Authorization: Bearer <token>`. Ohne gültiges Token a
 
 `full_upgrade` fehlt heißt `false`. Ein anderer Typ als Bool oder ein unbekanntes Feld wird mit HTTP 400 abgelehnt. Läuft schon apt (auch `unattended-upgrades`), antwortet POST mit HTTP 409.
 
-Ist das Root-Dateisystem normalerweise nur lesbar, kann `REMOUNT_PATHS` in `config.env` absolute Mountpoints nennen, getrennt durch Doppelpunkte:
+Vor und nach `run_update`, `run_upgrade` und `run_autoremove` kann `config.env` je zwei Befehle nennen. Abfragen führen diese Befehle nicht aus. Leere Slots werden übersprungen. Die Reihenfolge ist fest: `PRE_ACTION_1`, `PRE_ACTION_2`, apt, `POST_ACTION_1`, `POST_ACTION_2`.
 
 ```
-REMOUNT_PATHS=/:/boot/firmware
+PRE_ACTION_1=/usr/local/sbin/before-apt
+POST_ACTION_1="/usr/local/bin/apt-check --save /etc/apt/updateinfo.txt"
+POST_ACTION_2=/usr/local/sbin/after-apt
 ```
 
-Dann hängt der Dienst genau diese Pfade vor `run_update`, `run_upgrade` und `run_autoremove` beschreibbar ein und danach wieder nur lesbar. Abfragen ändern den Mount-Zustand nicht. Ohne die Zeile passiert kein Remount. Schlägt das Beschreibbar-Machen fehl, startet apt nicht (`remount_rw_failed`). Schlägt das Zurückschalten fehl, ist `operation.success` trotzdem `false` (`remount_ro_failed`), auch wenn apt selbst durchgelaufen ist. `update_available` enthält dann zusätzlich `filesystem` mit `ro`, `rw` oder `mixed`.
+Jeder Befehl beginnt mit einem absoluten Programmpfad. Der Dienst startet das Programm direkt, ohne Shell. `|`, `;`, `&&` und Umleitungen sind deshalb keine Shell-Syntax. Ein Befehl mit Leerzeichen steht in Anführungszeichen. Jeder Hook hat 120 Sekunden Zeit. Die Ausgabe steht in `operation.log`.
+
+Schlägt ein Pre-Schritt fehl, startet apt nicht (`pre_action_failed`). Die Post-Schritte laufen trotzdem, auch wenn apt fehlgeschlagen ist. Schlägt ein Post-Schritt fehl, ist `operation.success` `false` (`post_action_failed`), auch wenn apt selbst durchgelaufen ist. `POST_ACTION_2` läuft auch dann, wenn `POST_ACTION_1` fehlschlägt.
+
+Soll `update_available` den Mount-Zustand melden, nennt `FILESYSTEM_PATHS` die Mountpoints, getrennt durch Doppelpunkte. Der Dienst hängt sie dafür nicht um. Das Feld `filesystem` ist dann `ro`, `rw`, `mixed` oder `unknown`.
+
+`REMOUNT_PATHS` aus Version 1.1.0 gibt es nicht mehr. Ist die Zeile noch gesetzt, startet der Dienst nicht.
 
 Security-Updates sind Pakete, deren Archive oder Origin `security` enthält, auf Raspberry Pi OS also das Debian-Pocket `bookworm-security`. Pakete nur aus `archive.raspberrypi.com` zählen als reguläre Updates. `kept_back` sind Pakete, die ein normales Upgrade nicht mitnimmt.
 

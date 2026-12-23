@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import json
 import os
+import shlex
 import signal
 import stat
 import subprocess
@@ -46,6 +47,8 @@ LOG_CHARS = 8000
 POST_LOCK_WAIT = 5.0
 READ_LOCK_PROBE = 0.2
 READ_LOCK_WAIT = 8.0
+HOOK_TIMEOUT = 120.0
+HOOK_NAMES = ("PRE_ACTION_1", "PRE_ACTION_2", "POST_ACTION_1", "POST_ACTION_2")
 
 POST_ACTIONS = {
     "/v1/run_update": set(),
@@ -118,7 +121,15 @@ def read_version(path: Path | None = None) -> str:
     return version or "unknown"
 
 
-def parse_remount_paths(raw: str | None) -> list[str]:
+def reject_removed_remount_paths(raw: str | None) -> None:
+    if raw is not None and raw.strip() != "":
+        raise SystemExit(
+            "REMOUNT_PATHS is no longer supported; use PRE_ACTION_1, PRE_ACTION_2, "
+            "POST_ACTION_1, POST_ACTION_2 and FILESYSTEM_PATHS"
+        )
+
+
+def parse_filesystem_paths(raw: str | None) -> list[str]:
     if raw is None or raw.strip() == "":
         return []
     paths = []
@@ -126,20 +137,90 @@ def parse_remount_paths(raw: str | None) -> list[str]:
     for part in raw.split(":"):
         path = part.strip()
         if path == "":
-            raise SystemExit("REMOUNT_PATHS contains an empty path")
+            raise SystemExit("FILESYSTEM_PATHS contains an empty path")
         if not path.startswith("/"):
-            raise SystemExit(f"REMOUNT_PATHS entry must be absolute: {path}")
+            raise SystemExit(f"FILESYSTEM_PATHS entry must be absolute: {path}")
         if path in seen:
-            raise SystemExit(f"REMOUNT_PATHS contains {path} more than once")
+            raise SystemExit(f"FILESYSTEM_PATHS contains {path} more than once")
         seen.add(path)
         paths.append(path)
     return paths
 
 
-def validate_remount_paths(paths: list[str]) -> None:
+def validate_filesystem_paths(paths: list[str]) -> None:
     for path in paths:
         if not os.path.ismount(path):
-            raise SystemExit(f"REMOUNT_PATHS entry is not a mount point: {path}")
+            raise SystemExit(f"FILESYSTEM_PATHS entry is not a mount point: {path}")
+
+
+def parse_hook_command(name: str, raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if text == "":
+        return None
+    try:
+        parts = shlex.split(text)
+    except ValueError as exc:
+        raise SystemExit(f"{name} is not a valid command: {exc}") from exc
+    if not parts:
+        return None
+    program = parts[0]
+    if not program.startswith("/"):
+        raise SystemExit(f"{name} must start with an absolute path: {program}")
+    if not os.path.isfile(program) or not os.access(program, os.X_OK):
+        raise SystemExit(f"{name} is not an executable file: {program}")
+    return parts
+
+
+def load_hooks(environ) -> tuple[list[tuple[str, list[str]]], list[tuple[str, list[str]]]]:
+    pre = []
+    post = []
+    for name in HOOK_NAMES:
+        command = parse_hook_command(name, environ.get(name))
+        if command is None:
+            continue
+        if name.startswith("PRE_"):
+            pre.append((name, command))
+        else:
+            post.append((name, command))
+    return pre, post
+
+
+def hook_line(command: list[str]) -> str:
+    return shlex.join(command)
+
+
+def run_hook(command: list[str], timeout: float = HOOK_TIMEOUT) -> tuple[int, str]:
+    try:
+        process = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        output = _hook_output(exc.stdout, exc.stderr)
+        detail = f"timeout after {int(timeout)} seconds"
+        return 124, f"{output}\n{detail}".strip() if output else detail
+    except OSError as exc:
+        return 127, str(exc)
+    return process.returncode, _hook_output(process.stdout, process.stderr)
+
+
+def _hook_output(stdout, stderr) -> str:
+    chunks = []
+    for part in (stdout, stderr):
+        if not part:
+            continue
+        if isinstance(part, bytes):
+            part = part.decode("utf-8", "replace")
+        text = part.strip()
+        if text:
+            chunks.append(text)
+    return "\n".join(chunks)
 
 
 def mount_access_mode(path: str) -> str:
@@ -167,19 +248,6 @@ def filesystem_state(paths: list[str], read_mode=mount_access_mode) -> str:
     if all(mode == "rw" for mode in modes):
         return "rw"
     return "mixed"
-
-
-def remount_mountpoint(path: str, mode: str) -> None:
-    if mode not in ("ro", "rw"):
-        raise ValueError(mode)
-    process = subprocess.run(
-        ["mount", "-o", f"remount,{mode}", path],
-        capture_output=True,
-        text=True,
-    )
-    if process.returncode != 0:
-        detail = (process.stderr or process.stdout).strip()
-        raise RuntimeError(detail or f"remount {mode} failed for {path}")
 
 
 def dpkg_lock_held(path: str = DPKG_LOCK) -> bool:
@@ -284,18 +352,22 @@ class ServiceState:
         load_meta,
         run_command,
         lock_held,
-        remount_paths=None,
-        remount=None,
+        filesystem_paths=None,
         read_mount_mode=None,
+        pre_actions=None,
+        post_actions=None,
+        run_hook_command=None,
         version="unknown",
     ):
         self.load_snapshot = load_snapshot
         self.load_meta = load_meta
         self.run_command = run_command
         self.lock_held = lock_held
-        self.remount_paths = list(remount_paths or [])
-        self.remount = remount or remount_mountpoint
+        self.filesystem_paths = list(filesystem_paths or [])
         self.read_mount_mode = read_mount_mode or mount_access_mode
+        self.pre_actions = list(pre_actions or [])
+        self.post_actions = list(post_actions or [])
+        self.run_hook_command = run_hook_command or run_hook
         self.version = version
         self._state = threading.Lock()
         # Gehalten während eines Cache-Lesens und während apt-get läuft.
@@ -334,7 +406,7 @@ class ServiceState:
             "os_version": meta["os_version"],
             "version": self.version,
         }
-        if self.remount_paths:
+        if self.filesystem_paths:
             payload["filesystem"] = self._filesystem_value()
         payload["busy"] = busy
         payload["operation"] = operation
@@ -462,59 +534,57 @@ class ServiceState:
 
     def _filesystem_value(self) -> str:
         try:
-            return filesystem_state(self.remount_paths, self.read_mount_mode)
+            return filesystem_state(self.filesystem_paths, self.read_mount_mode)
         except Exception as exc:
             print(f"could not read filesystem state: {exc}", file=sys.stderr, flush=True)
             return "unknown"
 
-    def _remount(self, mode: str, rollback: bool) -> str | None:
-        if not self.remount_paths:
-            return None
-        switched = []
+    def _set_log(self, text: str) -> None:
+        with self._state:
+            if self._op_state == "running":
+                self._op_log = cap_log(text)
+
+    def _run_hooks(self, hooks, log_parts: list[str], stop_on_failure: bool) -> str | None:
         errors = []
-        for path in self.remount_paths:
-            try:
-                self.remount(path, mode)
-            except Exception as exc:
-                stayed = "read-only" if mode == "rw" else "read-write"
-                errors.append(f"{path} stayed {stayed}: {one_line(exc)}")
-                if rollback:
+        for slot, hook_command in hooks:
+            code, output = self.run_hook_command(hook_command)
+            entry = f"{slot}: {hook_line(hook_command)}"
+            if output:
+                entry = f"{entry}\n{output}"
+            log_parts.append(entry)
+            self._set_log("\n".join(log_parts))
+            if code != 0:
+                errors.append(
+                    f"{slot} failed with status {code}: {hook_line(hook_command)}"
+                )
+                if stop_on_failure:
                     break
-            else:
-                switched.append(path)
         if not errors:
             return None
-        message = "; ".join(errors)
-        if not rollback:
-            return message
-        rollback_errors = []
-        for done in reversed(switched):
-            try:
-                self.remount(done, "ro")
-            except Exception as exc:
-                rollback_errors.append(f"{done}: {one_line(exc)}")
-        if rollback_errors:
-            message += "; rollback to read-only failed: " + "; ".join(rollback_errors)
-        return message
+        return "; ".join(errors)
 
     def _run(self, command: list[str]) -> None:
         code = 1
-        log = ""
+        apt_log = ""
+        log_parts: list[str] = []
         error = None
         failure_code = None
         try:
-            rw_error = self._remount("rw", rollback=True)
-            if rw_error:
-                error = rw_error
-                failure_code = "remount_rw_failed"
+            pre_error = self._run_hooks(self.pre_actions, log_parts, stop_on_failure=True)
+            if pre_error:
+                error = pre_error
+                failure_code = "pre_action_failed"
             else:
                 try:
                     def on_log(text: str) -> None:
-                        with self._state:
-                            if self._op_state == "running":
-                                self._op_log = text
+                        prefix = "\n".join(log_parts)
+                        combined = f"{prefix}\n{text}" if prefix and text else (prefix or text)
+                        self._set_log(combined)
 
-                    code, log = self.run_command(command, on_log)
+                    code, apt_log = self.run_command(command, on_log)
+                    if apt_log:
+                        log_parts.append(apt_log)
+                        self._set_log("\n".join(log_parts))
                 except Exception as exc:
                     error = f"apt-get could not be started: {exc}"
                     failure_code = "apt_failed"
@@ -525,27 +595,14 @@ class ServiceState:
                         failure_code = "apt_failed"
         finally:
             try:
-                ro_error = self._remount("ro", rollback=False)
+                post_error = self._run_hooks(
+                    self.post_actions, log_parts, stop_on_failure=False
+                )
+                log = cap_log("\n".join(part for part in log_parts if part))
                 with self._state:
-                    if failure_code == "remount_rw_failed":
-                        message = error or "remount read-write failed"
-                        if ro_error:
-                            message = f"{message}; {ro_error}"
-                        self._mark_finished(False, "remount_rw_failed", message, log)
-                    elif ro_error and error is None:
-                        self._mark_finished(
-                            False,
-                            "remount_ro_failed",
-                            f"apt succeeded, but {ro_error}",
-                            log,
-                        )
-                    elif ro_error and error is not None:
-                        self._mark_finished(
-                            False,
-                            "remount_ro_failed",
-                            f"{error}; {ro_error}",
-                            log,
-                        )
+                    if post_error:
+                        message = post_error if error is None else f"{error}; {post_error}"
+                        self._mark_finished(False, "post_action_failed", message, log)
                     elif error is not None:
                         self._mark_finished(False, failure_code or "apt_failed", error, log)
                     else:
@@ -732,15 +789,19 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"cannot read token file: {exc}") from exc
     if not os.access(APT_GET, os.X_OK):
         raise SystemExit(f"apt-get not executable: {APT_GET}")
-    remount_paths = parse_remount_paths(os.environ.get("REMOUNT_PATHS"))
-    validate_remount_paths(remount_paths)
+    reject_removed_remount_paths(os.environ.get("REMOUNT_PATHS"))
+    filesystem_paths = parse_filesystem_paths(os.environ.get("FILESYSTEM_PATHS"))
+    validate_filesystem_paths(filesystem_paths)
+    pre_actions, post_actions = load_hooks(os.environ)
     version = read_version()
     state = ServiceState(
         load_snapshot=load_apt_snapshot,
         load_meta=load_host_meta,
         run_command=run_apt_get,
         lock_held=dpkg_lock_held,
-        remount_paths=remount_paths,
+        filesystem_paths=filesystem_paths,
+        pre_actions=pre_actions,
+        post_actions=post_actions,
         version=version,
     )
     try:

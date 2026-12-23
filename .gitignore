@@ -1,4 +1,5 @@
 __pycache__/
+.cursor/
 *.py[cod]
 *.token
 .token
